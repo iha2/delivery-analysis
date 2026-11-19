@@ -36,6 +36,8 @@ _DEV_SQL = (
     "AND value IS NOT NULL AND TRIM(value) != '' ORDER BY record_id, name"
 )
 
+DEV2_SHARE = 0.25  # Dev2 is usually the reviewer, so gets a quarter; Dev1 gets the rest
+
 _DEV_NAME = re.compile(r"^dev[12]_\d+$")  # the field slug plus its numeric id, nothing else
 
 _DONE_SQL = (
@@ -86,8 +88,8 @@ class Credit:
 def dev_shares(conn: sqlite3.Connection, issue_ids: Iterable[str]) -> Dict[str, Dict[str, float]]:
     """Shares from the Jira Dev1 and Dev2 fields (properties `dev1_*`, `dev2_*` holding account ids).
 
-    Two different developers get half each; one, or the same one twice, gets the whole issue. Issues
-    with neither field set are absent.
+    Two different developers: Dev1 gets 75% and Dev2, usually the reviewer, 25% (`DEV2_SHARE`). One, or
+    the same one twice, gets the whole issue. Issues with neither field set are absent.
     """
     wanted = set(issue_ids)
     if not wanted:
@@ -99,9 +101,11 @@ def dev_shares(conn: sqlite3.Connection, issue_ids: Iterable[str]) -> Dict[str, 
             slot.setdefault(row["name"][:4], row["value"].strip())
     shares: Dict[str, Dict[str, float]] = {}
     for issue_id, slots in accounts.items():
-        keys = {actor_for(account) for account in slots.values()} - {None}
-        if keys:
-            shares[issue_id] = {key: 1.0 / len(keys) for key in sorted(keys)}
+        dev1, dev2 = actor_for(slots.get("dev1")), actor_for(slots.get("dev2"))
+        if dev1 and dev2 and dev1 != dev2:
+            shares[issue_id] = {dev1: 1.0 - DEV2_SHARE, dev2: DEV2_SHARE}
+        elif dev1 or dev2:
+            shares[issue_id] = {dev1 or dev2: 1.0}
     return shares
 
 
