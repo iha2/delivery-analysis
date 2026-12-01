@@ -55,7 +55,7 @@ Participation(P)  = sum over others' pull requests of     V(p) x min(1, 0.05  x 
 
 In plain words: a change to a file that many others import is worth more than a change to a leaf file; fixing a reviewer's catch in a core file costs more than in a leaf file; and a commit is not impact, a pull request is. A comment counts as acted on when a later commit changes the same file within 10 lines of it before the pull request closes.
 
-**Who gets the points.** Jira `Dev1` and `Dev2` first (half each when both are set and differ), then Claude-era evidence, then linked pull request authors, then the assignee. A ticket counts from the first time it reached **Dev Done** or later, and the Jira sync also pulls tickets from other projects when a team member is Dev1 or Dev2.
+**Who gets the points.** Jira `Dev1` and `Dev2` first: when both are set and differ, `Dev1` gets 75% and `Dev2`, usually the reviewer, 25%; one alone gets the whole ticket. Then Claude-era evidence, then linked pull request authors, then the assignee. A ticket counts from the first time it reached **Dev Done** or later, and the Jira sync also pulls tickets from other projects when a team member is Dev1 or Dev2.
 
 Reviewing is also reported separately: **PRs reviewed** (others' pull requests where you left at least one comment) and **Review value** (comments plus half a point per approval).
 
@@ -84,7 +84,18 @@ uv run delivery-analysis teams discover --repo bitbucket:REPO --save NAME   buil
 
 uv run delivery-analysis sync              sync every configured source
 uv run delivery-analysis code build        clone, build the code graph, rebuild impact
-uv run delivery-analysis serve             open the app on http://127.0.0.1:8000
+uv run delivery-analysis serve             start the API on http://127.0.0.1:8000 (API only; see Development for the pages)
+```
+
+### Development and build
+
+The pages are a Next.js app (React 19 and Astryx) in `web/`. Node 22.13 or later is required.
+
+```
+scripts/dev.sh                             FastAPI on 8001 and Next dev on http://localhost:8000
+cd web && npm ci && npm run build          production build (standalone output in web/.next/standalone)
+cd web && npx vitest run                   frontend tests
+RUN_SLOW=1 uv run pytest tests/test_start_script.py     smoke test of scripts/start.sh (needs the build)
 ```
 
 | Variable in `.env` | Used for |
@@ -92,8 +103,59 @@ uv run delivery-analysis serve             open the app on http://127.0.0.1:8000
 | `BITBUCKET` (and optional `BITBUCKET_WORKSPACE`) | Atlassian API token with `read:repository:bitbucket` and `read:pullrequest:bitbucket`; also used by git to clone |
 | `ATLASSIAN`, `ATLASSIAN_EMAIL` (and `JIRA_BASE_URL`) | Jira read access; a scoped token needs `JIRA_BASE_URL=https://api.atlassian.com/ex/jira/<cloudId>` |
 | `ANTHROPIC_ADMIN` (or `ANTHROPIC`) | Claude usage and cost; the Enterprise per-user cost report needs the `read:analytics` scope |
+| `BITBUCKET_BUDGET` (optional) | Bitbucket requests per sync, default 900, at most 20000. Pull request detail costs about 4 requests each, so raise it to clear a backlog in fewer syncs. The client still slows down and stops when Bitbucket rate limits the token. For one run only, use `backfill --budget N`, or `backfill --until-done` (see below). |
 
 Values are never printed or stored by the app. Data lives in `delivery.sqlite` in the results folder (`GITHUB_ANALYSIS_RESULTS`, default `~/github-analysis-results`); clones sit beside it, read-only. Tests: `uv run pytest` (no network, no real credentials, made-up people only).
+
+## AI uplift dashboard
+
+The **AI uplift** page (`/uplift`) compares each direct report's delivery before and after their Day 0.
+
+1. Set each direct report's level and Day 0 (replace `NAME` with the person's name as it appears in the app):
+   ```
+   uv run delivery-analysis cohort set "NAME" --level Mid --day0 YYYY-MM-DD
+   ```
+2. Fetch deeper history once, then rebuild the code graph:
+   ```
+   uv run delivery-analysis backfill --days 450
+   uv run delivery-analysis code build
+   ```
+3. With `uv run delivery-analysis serve` running, open http://127.0.0.1:8000/uplift.
+
+The graphs use 30-day blocks around Day 0. For each block they show the median and average of everyone in the cohort, and for the person the median and average before and after Day 0.
+
+A backfill does not fetch stored history again. Each sync records the date range it fetched. A backfill uses those ranges, plus any earlier backfill, to find which parts of the requested window are stored:
+
+- **No gaps:** only new data is read.
+- **A hole:** reading starts at the first hole, so older stored history isn't read again.
+- **Nothing stored:** the whole window is read.
+
+For Bitbucket data fetched before ranges were recorded, three weeks or more without a stored pull request counts as a hole.
+
+Sources that are not set up keep their saved position. Use `--force` to fetch everything again.
+
+To clear a large backlog in one go, run `uv run delivery-analysis backfill --only bitbucket --until-done`. It drops the request budget and paces itself against Bitbucket's rate limit:
+
+- each time Bitbucket says to wait, it waits (Retry-After, else a pause that grows to 5 minutes) and then carries on;
+- near the limit, it spreads its calls out;
+- it stops when everything is fetched or after `--max-hours` (default 8); whatever is left carries over.
+
+Only one sync runs at a time on a database. While a backfill or `sync` runs, the app's refresh is skipped and says so; a `sync` or backfill started meanwhile waits for the other to finish, for up to 2 hours.
+
+A run cut short by the Bitbucket request budget continues on the next run. Repositories that haven't finished syncing go first, so another repository's backlog can't use up the budget.
+
+On the AI uplift and AI year graphs, a block or month where nobody in the comparison group has anything shows as **no data**, not 0. It is left out of the before and after figures. It usually means the selected repositories, or the fetched history, don't cover that stretch.
+
+### AI year
+
+The **AI year** page (`/ai-year`) shows each direct report's last twelve calendar months, split at their AI start. The AI start is their first day with Claude cost. The month the AI start falls in counts as since AI.
+
+- **Graphs:** story points, PRs merged and reviews given, with the same lines and Compare against picker as AI uplift.
+- **By sprint:** the switch swaps calendar months for the sprints of the Jira board most of the person's tickets were sprinted on, over the last year. The comparison group is measured over the same sprints, the sprint of the AI start counts as since AI, and the running sprint stays out of the medians. Sprint dates come from each ticket's sprint field and are refreshed after every sync.
+- **AI effect:** for each graph, the change from before to since AI, next to the comparison group's change.
+- **Expectations:** the level expectations, judged separately on Before AI and Since AI, with the 30/60/90 verdict words.
+
+A person with no linked Claude use is shown for the whole year, with no before-and-after split.
 
 ## What building it taught us
 
@@ -107,6 +169,21 @@ Values are never printed or stored by the app. Data lives in `delivery.sqlite` i
 8. **Recent weeks look low**, because work waiting in Dev Done is understated until it moves on.
 
 More in [docs/](docs/README.md) and [AGENTS.md](AGENTS.md).
+
+## Hosting (container / Azure App Service)
+
+The app has no login of its own. Put it behind your identity provider (for example App Service Authentication with Entra ID) and a private network before giving it a hostname.
+
+`Dockerfile` builds the web app: `podman build -t delivery-analytics .`, then `podman run -p 8000:8000 -v da-data:/home/data delivery-analytics`. The container runs two processes under `scripts/start.sh`: the Next server on port 8000 (pages, and a rewrite of `/api/*`) and FastAPI on `127.0.0.1:8001` (API only). If either stops, the script stops the other and exits non-zero, so the host restarts the container. The database is kept in `/home/data`. Set these app settings:
+
+| Setting | Value |
+|---------|-------|
+| `PUBLIC_HOSTS` | Hostnames the app answers on over https, comma separated, for example `delivery.movedocs.com,<app>.azurewebsites.net` |
+| `WEBSITES_PORT` | `8000` |
+| `WEBSITES_ENABLE_APP_SERVICE_STORAGE` | `true`, so the database survives restarts |
+| `ATLASSIAN`, `ATLASSIAN_EMAIL`, `JIRA_BASE_URL`, `BITBUCKET`, `BITBUCKET_WORKSPACE`, `ANTHROPIC`, `ANTHROPIC_ADMIN` | As in `.env.example`, ideally Key Vault references |
+
+Run one instance only, because SQLite cannot be shared between instances. The image sets `SQLITE_JOURNAL_MODE=DELETE`, because WAL mode is unsafe on the network storage behind `/home`. `BIND_HOST` (default `127.0.0.1`, `0.0.0.0` in the image) sets the listen address.
 
 ---
 

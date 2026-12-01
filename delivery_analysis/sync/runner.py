@@ -10,7 +10,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 from delivery_analysis.connectors.base import Connector
 from delivery_analysis.model.records import Batch
 from delivery_analysis.settings import redact
-from delivery_analysis.store import sync_state
+from delivery_analysis.store import fetched_range, sync_state
 from delivery_analysis.store.upsert import write_batch
 
 _ISO_Z = "%Y-%m-%dT%H:%M:%SZ"
@@ -29,7 +29,7 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime(_ISO_Z)
 
 
-def shift_cursor(cursor: Optional[str], days: int) -> Optional[str]:
+def shift_cursor(cursor: Optional[str], days: float) -> Optional[str]:
     """Move a stored cursor back by `days`. Empty or unparseable cursors mean a full sync (None)."""
     if not cursor:
         return None
@@ -58,12 +58,29 @@ def _commit_batch(
     return written
 
 
+def _record_range(conn: sqlite3.Connection, connector: str, scope: str, since: Optional[str],
+                  before: Optional[str]) -> None:
+    """Remember that [since, new cursor] is fetched, when this run started from a known date and finished.
+
+    A run cut short (no new cursor) or one that started from the connector's own window records nothing."""
+    after = sync_state.get_cursor(conn, connector, scope)
+    if not since or not after or after == before:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fetched_range.add(conn, connector, scope, since, after)
+        conn.execute("COMMIT")
+    except sqlite3.Error:  # never fail a sync over bookkeeping (for example an older database)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def _run_job(
     conn: sqlite3.Connection,
     lock: threading.Lock,
     connector: Connector,
     scope: str,
-    overlap_days: int,
+    overlap_hours: float,
     redact_values: Sequence[str],
     now: Callable[[], str],
     emit: Callable[[str], None],
@@ -72,11 +89,12 @@ def _run_job(
     try:
         with lock:
             cursor = sync_state.get_cursor(conn, connector.name, scope)
-        since = shift_cursor(cursor, overlap_days)
+        since = shift_cursor(cursor, overlap_hours / 24)
         for batch in connector.sync(scope, since):
             with lock:
                 total += _commit_batch(conn, connector.name, scope, batch, now())
         with lock:
+            _record_range(conn, connector.name, scope, since, cursor)
             sync_state.save_state(
                 conn, connector.name, scope, status="ok", error=None, records=total, now=now()
             )
@@ -129,14 +147,14 @@ def _run_connector(
     lock: threading.Lock,
     connector: Connector,
     scopes: Sequence[str],
-    overlap_days: int,
+    overlap_hours: float,
     redact_values: Sequence[str],
     now: Callable[[], str],
     emit: Callable[[str], None],
 ) -> List[SourceResult]:
     """One worker per connector: its scopes run one after another, in order."""
     return [
-        _run_job(conn, lock, connector, scope, overlap_days, redact_values, now, emit)
+        _run_job(conn, lock, connector, scope, overlap_hours, redact_values, now, emit)
         for scope in scopes
     ]
 
@@ -145,7 +163,7 @@ def run_sync(
     conn: sqlite3.Connection,
     connectors: Iterable[Connector],
     *,
-    overlap_days: int = 7,
+    overlap_hours: float = 2,
     only: Optional[str] = None,
     redact_values: Sequence[str] = (),
     now: Callable[[], str] = utc_now_iso,
@@ -181,7 +199,7 @@ def run_sync(
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         futures = [
             pool.submit(
-                _run_connector, conn, lock, connector, scopes, overlap_days, redact_values, now, emit
+                _run_connector, conn, lock, connector, scopes, overlap_hours, redact_values, now, emit
             )
             for connector, scopes in jobs
         ]

@@ -27,11 +27,14 @@ from delivery_analysis.settings import (
 )
 from delivery_analysis.store.db import connect, migrate
 from delivery_analysis.store.repo_selection import detail_progress
+from delivery_analysis.cli import backfill as backfill_cli
 from delivery_analysis.cli import code as code_cli
+from delivery_analysis.cli import cohort as cohort_cli
 from delivery_analysis.cli import projects as projects_cli
 from delivery_analysis.cli import repos as repos_cli
 from delivery_analysis.cli import teams as teams_cli
 from delivery_analysis.cli import tokens as tokens_cli
+from delivery_analysis.sync.lock import CLI_WAIT_SECONDS, SyncBusy, sync_lock
 from delivery_analysis.sync.service import sync_and_reconcile
 from github_analysis.cli.commands import COMMAND_REGISTRARS
 
@@ -55,7 +58,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  teams     Discover, save, import and export team rosters\n"
             "  repos     Choose which repositories are synced\n"
             "  projects  Choose which Jira projects are synced\n"
-            "  code      Clone repositories and build code-weighted impact\n\n"
+            "  code      Clone repositories and build code-weighted impact\n"
+            "  cohort    Set each direct report's level and Day 0\n"
+            "  backfill  Re-read Jira and Bitbucket further back (default 450 days)\n\n"
             "GitHub report commands (need GitHub CLI `gh` authenticated with read access):\n"
             "  analyze   Fetch data from GitHub and write TSV reports\n"
             "  export    Convert TSV reports to Excel\n"
@@ -69,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = commands.add_parser("serve", help="Start the local web app on 127.0.0.1")
     serve.add_argument("--port", type=int, default=8000, help="Port to listen on (default 8000)")
+    serve.add_argument("--origin-port", type=int, default=None, help="Port browsers use when a proxy relays to this one")
     serve.add_argument("--no-browser", action="store_true", help="Do not open the browser")
 
     sync = commands.add_parser("sync", help="Sync configured sources into the local database")
@@ -83,15 +89,23 @@ def build_parser() -> argparse.ArgumentParser:
     projects_cli.register(commands)
     tokens_cli.register(commands)
     code_cli.register(commands)
+    cohort_cli.register(commands)
+    backfill_cli.register(commands)
     return parser
 
 
 def _serve(args: argparse.Namespace, settings: Settings, environ: Dict[str, str]) -> int:
-    app = create_app(settings.db_path, settings=settings, environ=environ, port=args.port)
+    app = create_app(
+        settings.db_path, settings=settings, environ=environ, port=args.port,
+        origin_port=args.origin_port, public_hosts=settings.public_hosts,
+        isolate_sync=True,  # a long sync must not starve the API's requests
+        request_threads=2,  # see create_app: a few at a time beats all at once
+    )
     url = f"http://{settings.host}:{args.port}"
     if not args.no_browser:
         threading.Timer(1.0, webbrowser.open, args=[url]).start()
-    print(f"Serving on {url} (local only). Press Ctrl+C to stop.")
+    scope = "also https://" + ", https://".join(settings.public_hosts) if settings.public_hosts else "local only"
+    print(f"Serving on {url} ({scope}). Press Ctrl+C to stop.")
     uvicorn.run(app, host=settings.host, port=args.port, log_level="info")
     return 0
 
@@ -114,9 +128,16 @@ def _sync(
     conn = connect(settings.db_path)
     try:
         migrate(conn)
-        results, lines, failed_teams = sync_and_reconcile(
-            conn, active, settings, environ, only=args.source, log=print
-        )
+        try:
+            with sync_lock(conn, wait_seconds=CLI_WAIT_SECONDS, on_wait=lambda: print(
+                    "Another sync or backfill is running on this database; waiting for it to finish.")):
+                results, lines, failed_teams = sync_and_reconcile(
+                    conn, active, settings, environ, only=args.source, log=print,
+                    fetch_code=bool((environ.get("BITBUCKET") or "").strip()),  # keep the code clones current
+                )
+        except SyncBusy as exc:
+            print(str(exc))
+            return 1
         if not results:
             print(
                 "Nothing to sync: no repositories are selected. "
@@ -203,6 +224,10 @@ def main(
         return tokens_cli.run(args, settings)
     if args.command == "code":
         return code_cli.run(args, settings, env)
+    if args.command == "cohort":
+        return cohort_cli.run(args, settings)
+    if args.command == "backfill":
+        return backfill_cli.run(args, settings, env, transport=transport)
     if args.command == "serve":
         return _serve(args, settings, env)
     if args.command == "sync":

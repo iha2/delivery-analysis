@@ -9,6 +9,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 from delivery_analysis.metrics.delivered import DELIVERED_AT_SQL
 from delivery_analysis.metrics.people import People, Scope, actor_key
 from delivery_analysis.metrics.window import Window
+from delivery_analysis.store.db import all_rows
 
 CREDIT_NOTE = (
     "{pr} of {n} completed issue(s) were credited to the authors of their linked pull requests; "
@@ -36,6 +37,8 @@ _DEV_SQL = (
     "AND value IS NOT NULL AND TRIM(value) != '' ORDER BY record_id, name"
 )
 
+DEV2_SHARE = 0.25  # Dev2 is usually the reviewer, so gets a quarter; Dev1 gets the rest
+
 _DEV_NAME = re.compile(r"^dev[12]_\d+$")  # the field slug plus its numeric id, nothing else
 
 _DONE_SQL = (
@@ -52,6 +55,8 @@ _PR_AUTHORS_SQL = (
     "WHERE l.kind = 'implements' AND l.from_kind = 'change_request' AND l.to_kind = 'work_item' "
     "AND c.author_account IS NOT NULL AND c.author_account != ''"
 )
+_TICKET_CREDIT_SQL = "SELECT work_item_source, work_item_id, person_id, share FROM ticket_credit"
+
 _FIRST_MERGE_SQL = (
     "SELECT l.to_id AS issue_id, MIN(c.merged_at) AS merged_at "
     "FROM link l JOIN change_request c ON c.source = 'bitbucket' AND c.source_id = l.from_id "
@@ -86,22 +91,24 @@ class Credit:
 def dev_shares(conn: sqlite3.Connection, issue_ids: Iterable[str]) -> Dict[str, Dict[str, float]]:
     """Shares from the Jira Dev1 and Dev2 fields (properties `dev1_*`, `dev2_*` holding account ids).
 
-    Two different developers get half each; one, or the same one twice, gets the whole issue. Issues
-    with neither field set are absent.
+    Two different developers: Dev1 gets 75% and Dev2, usually the reviewer, 25% (`DEV2_SHARE`). One, or
+    the same one twice, gets the whole issue. Issues with neither field set are absent.
     """
     wanted = set(issue_ids)
     if not wanted:
         return {}
     accounts: Dict[str, Dict[str, str]] = {}
-    for row in conn.execute(_DEV_SQL):
+    for row in all_rows(conn, _DEV_SQL):
         if row["record_id"] in wanted and _DEV_NAME.match(row["name"]):
             slot = accounts.setdefault(row["record_id"], {})
             slot.setdefault(row["name"][:4], row["value"].strip())
     shares: Dict[str, Dict[str, float]] = {}
     for issue_id, slots in accounts.items():
-        keys = {actor_for(account) for account in slots.values()} - {None}
-        if keys:
-            shares[issue_id] = {key: 1.0 / len(keys) for key in sorted(keys)}
+        dev1, dev2 = actor_for(slots.get("dev1")), actor_for(slots.get("dev2"))
+        if dev1 and dev2 and dev1 != dev2:
+            shares[issue_id] = {dev1: 1.0 - DEV2_SHARE, dev2: DEV2_SHARE}
+        elif dev1 or dev2:
+            shares[issue_id] = {dev1 or dev2: 1.0}
     return shares
 
 
@@ -116,11 +123,11 @@ def credit_for(conn: sqlite3.Connection, window: Window) -> Credit:
     wanted = {row["source_id"] for row in issues}
     devs = dev_shares(conn, wanted)
     evidence: Dict[str, Dict[str, float]] = {}
-    for row in conn.execute("SELECT work_item_source, work_item_id, person_id, share FROM ticket_credit"):
+    for row in all_rows(conn, _TICKET_CREDIT_SQL):
         if row["work_item_source"] == "jira" and row["work_item_id"] in wanted:
             evidence.setdefault(row["work_item_id"], {})[f"person:{row['person_id']}"] = row["share"]
     authors: Dict[str, Counter] = {}
-    for row in conn.execute(_PR_AUTHORS_SQL):
+    for row in all_rows(conn, _PR_AUTHORS_SQL):
         if row["issue_id"] in wanted:
             authors.setdefault(row["issue_id"], Counter())[row["author"]] += 1
     credit = Credit(issues=issues)
